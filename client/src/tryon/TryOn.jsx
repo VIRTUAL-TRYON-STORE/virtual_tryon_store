@@ -61,6 +61,7 @@ import {
   buildKeepLookup,
   createForegroundCompositor,
 } from "./segmentationOverlay.js";
+import { createPoseOneEuroFilters } from "./oneEuroFilter.js";
 
 // ---- Constants ---------------------------------------------------------------
 
@@ -75,19 +76,58 @@ const SEGMENTER_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/image_segmenter/" +
   "selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite";
 
-// Run segmentation every N frames while the garment is visible (>1 reuses the previous mask).
-const SEGMENT_EVERY_N_FRAMES = 3;
-
-// 1 = no smoothing (jittery), 0.1 = very smooth (laggy)
-const SMOOTHING = 0.35;
-
 const CANVAS_W = 640;
 const CANVAS_H = 480;
 
-// ---- Helper ------------------------------------------------------------------
+// One Euro filter defaults: pixel values use beta ~0.01; angle in radians uses
+// a larger beta because angular velocity (rad/s) is numerically much smaller than px/s.
+const DEFAULT_MIN_CUTOFF = 1.0;
+const PIXEL_BETA = 0.01;
+const ANGLE_BETA = 1.0;
+const DERIVATIVE_CUTOFF = 1.0;
 
-function smoothValue(prev, next) {
-  return prev + (next - prev) * SMOOTHING;
+// Adaptive segmentation thresholds (rolling average over ~30 processed frames).
+const PERF_WINDOW_SIZE = 30;
+const SEG_UP_2_MS = 45;
+const SEG_UP_3_MS = 70;
+const SEG_DOWN_1_MS = 35;
+const SEG_DOWN_2_MS = 55;
+
+// Safety net: disable foreground segmentation if FPS stays below 12 for 3s.
+const LOW_FPS_THRESHOLD = 12;
+const LOW_FPS_DURATION_MS = 3000;
+
+// ---- Helpers -----------------------------------------------------------------
+
+/**
+ * Tries to initialize a MediaPipe task on GPU first, falling back to CPU if GPU throws.
+ */
+async function createWithDelegateFallback(createTask, modelAssetPath, extraOptions = {}) {
+  for (const delegate of ["GPU", "CPU"]) {
+    try {
+      const instance = await createTask({
+        baseOptions: { modelAssetPath, delegate },
+        ...extraOptions,
+      });
+      return { instance, delegate };
+    } catch (err) {
+      if (delegate === "CPU") {
+        throw err;
+      }
+      console.warn(
+        `[TryOn] GPU delegate failed for ${modelAssetPath}, falling back to CPU:`,
+        err
+      );
+    }
+  }
+}
+
+function formatDelegateBadge(delegates) {
+  if (!delegates.pose) return "";
+  if (!delegates.segmenter || delegates.pose === delegates.segmenter) {
+    return delegates.pose;
+  }
+  return `Pose ${delegates.pose} / Seg ${delegates.segmenter}`;
 }
 
 // ---- Component ---------------------------------------------------------------
@@ -104,24 +144,29 @@ export default function TryOn({ clothingImage, showControls = false }) {
   const segmenterRef = useRef(null); // MediaPipe ImageSegmenter instance
   const keepLutRef = useRef(null); // Uint8Array lookup for keep-in-front labels
   const rafRef = useRef(null); // current requestAnimationFrame id
-  const smoothedRef = useRef(null); // { x, y, w, t, a } smoothed pose
+  const rvfcRef = useRef(null); // current requestVideoFrameCallback id
   const streamRef = useRef(null); // MediaStream from getUserMedia
+  const lowFpsSinceRef = useRef(null); // timestamp when FPS first dropped below 12
 
-  // Slider multipliers & toggle live in refs so the rAF loop reads the latest
+  // Slider multipliers & toggle live in refs so the frame loop reads the latest
   // value without triggering renders.
   const widthMultRef = useRef(2);
   const heightMultRef = useRef(1.4);
   const offsetMultRef = useRef(0.12);
+  const minCutoffRef = useRef(DEFAULT_MIN_CUTOFF);
   const handsInFrontRef = useRef(true);
 
   // UI state - these do need to trigger renders.
   const [status, setStatus] = useState("loading"); // "loading"|"running"|"error"
   const [errorMsg, setErrorMsg] = useState("");
   const [segmenterError, setSegmenterError] = useState("");
+  const [autoDisabledNotice, setAutoDisabledNotice] = useState("");
   const [fps, setFps] = useState(0);
+  const [delegates, setDelegates] = useState({ pose: null, segmenter: null });
 
   // Controls display values (only matter when showControls is true).
   const [handsInFront, setHandsInFront] = useState(true);
+  const [minCutoffVal, setMinCutoffVal] = useState(DEFAULT_MIN_CUTOFF);
   const [widthVal, setWidthVal] = useState(2);
   const [heightVal, setHeightVal] = useState(1.4);
   const [offsetVal, setOffsetVal] = useState(0.12);
@@ -142,14 +187,82 @@ export default function TryOn({ clothingImage, showControls = false }) {
     // Offscreen compositor for keeping hair, face, neck and hands in front.
     const compositor = createForegroundCompositor(CANVAS_W, CANVAS_H);
 
-    // Per-effect counters for FPS reporting, monotonic timestamps, and frame skipping.
+    // Frame-rate-independent One Euro filters for x, y, width, torso length, angle.
+    const poseFilters = createPoseOneEuroFilters({
+      minCutoff: DEFAULT_MIN_CUTOFF,
+      pixelBeta: PIXEL_BETA,
+      angleBeta: ANGLE_BETA,
+      dCutoff: DERIVATIVE_CUTOFF,
+    });
+
+    const hasRVFC = typeof video.requestVideoFrameCallback === "function";
+
+    // Per-effect counters for FPS reporting, monotonic timestamps, and adaptive segmentation.
     let fpsFrames = 0;
     let fpsLastTime = performance.now();
     let lastReportedFps = 0;
     let lastVideoTimestamp = 0;
+    let lastVideoTime = -1;
+
+    // Adaptive segmentation state (starts at every frame = 1).
+    let segInterval = 1;
     let segFrameIndex = 0;
+    const perfSamples = new Float64Array(PERF_WINDOW_SIZE);
+    let perfWriteIdx = 0;
+    let perfCount = 0;
+    let perfSum = 0;
+
+    function resetAdaptiveSegmentation() {
+      segInterval = 1;
+      segFrameIndex = 0;
+      perfWriteIdx = 0;
+      perfCount = 0;
+      perfSum = 0;
+    }
+
+    function recordFrameCost(frameMs) {
+      if (perfCount < PERF_WINDOW_SIZE) {
+        perfSamples[perfWriteIdx] = frameMs;
+        perfSum += frameMs;
+        perfCount += 1;
+      } else {
+        perfSum -= perfSamples[perfWriteIdx];
+        perfSamples[perfWriteIdx] = frameMs;
+        perfSum += frameMs;
+      }
+      perfWriteIdx = (perfWriteIdx + 1) % PERF_WINDOW_SIZE;
+
+      // Wait for a full window of ~30 frames before adapting interval.
+      if (perfCount < PERF_WINDOW_SIZE) return;
+
+      const avgMs = perfSum / perfCount;
+      let nextInterval = segInterval;
+
+      if (segInterval === 1) {
+        if (avgMs > SEG_UP_3_MS) nextInterval = 3;
+        else if (avgMs > SEG_UP_2_MS) nextInterval = 2;
+      } else if (segInterval === 2) {
+        if (avgMs > SEG_UP_3_MS) nextInterval = 3;
+        else if (avgMs < SEG_DOWN_1_MS) nextInterval = 1;
+      } else {
+        // segInterval === 3
+        if (avgMs < SEG_DOWN_1_MS) nextInterval = 1;
+        else if (avgMs < SEG_DOWN_2_MS) nextInterval = 2;
+      }
+
+      if (nextInterval !== segInterval) {
+        segInterval = nextInterval;
+        segFrameIndex = 0;
+        perfWriteIdx = 0;
+        perfCount = 0;
+        perfSum = 0;
+      }
+    }
 
     setSegmenterError("");
+    setAutoDisabledNotice("");
+    setDelegates({ pose: null, segmenter: null });
+    lowFpsSinceRef.current = null;
 
     // Pre-load the clothing image so drawImage is instant inside the loop.
     const shirt = new Image();
@@ -168,31 +281,29 @@ export default function TryOn({ clothingImage, showControls = false }) {
       return (p.visibility ?? 1) > 0.5;
     }
 
-    // ---- rAF detection loop --------------------------------------------------
+    // ---- Frame processing loop -----------------------------------------------
 
-    function detectLoop() {
-      // Pattern 1: bail out if this effect instance has been cleaned up.
+    function scheduleNextFrame() {
       if (!alive) return;
-
-      const frameNow = performance.now();
-      fpsFrames += 1;
-      if (frameNow - fpsLastTime >= 500) {
-        const nextFps = Math.round((fpsFrames * 1000) / (frameNow - fpsLastTime));
-        fpsFrames = 0;
-        fpsLastTime = frameNow;
-        if (nextFps !== lastReportedFps) {
-          lastReportedFps = nextFps;
-          setFps(nextFps);
-        }
+      if (hasRVFC) {
+        rvfcRef.current = video.requestVideoFrameCallback(onVideoFrame);
+      } else {
+        rafRef.current = requestAnimationFrame(onAnimationFrame);
       }
+    }
 
+    function processFrame() {
       const landmarker = landmarkerRef.current;
-      if (!landmarker || video.readyState < 2) {
-        rafRef.current = requestAnimationFrame(detectLoop);
+      if (!landmarker || video.readyState < 2 || video.videoWidth === 0) {
         return;
       }
 
-      let videoTimestamp = frameNow;
+      const procStart = performance.now();
+
+      // Count processed camera frames only (never skipped loop ticks).
+      fpsFrames += 1;
+
+      let videoTimestamp = procStart;
       if (videoTimestamp <= lastVideoTimestamp) {
         videoTimestamp = lastVideoTimestamp + 1;
       }
@@ -205,113 +316,156 @@ export default function TryOn({ clothingImage, showControls = false }) {
       const shouldersVisible = lm && isVisible(lm[11]) && isVisible(lm[12]);
 
       if (!shouldersVisible) {
-        // Nobody in frame: hide the shirt and forget the last position so
+        // Nobody in frame: hide the shirt and reset filters/masks so
         // the overlay snaps into place immediately when shoulders reappear.
-        smoothedRef.current = null;
+        poseFilters.reset();
         compositor.resetMask();
-        segFrameIndex = 0;
-        rafRef.current = requestAnimationFrame(detectLoop);
-        return;
-      }
+        resetAdaptiveSegmentation();
+        lowFpsSinceRef.current = null;
+      } else {
+        // Landmark indices:
+        //   11 = left shoulder,  12 = right shoulder
+        //   23 = left hip,       24 = right hip
+        const leftShoulder = toPixels(lm[11]);
+        const rightShoulder = toPixels(lm[12]);
 
-      // Landmark indices:
-      //   11 = left shoulder,  12 = right shoulder
-      //   23 = left hip,       24 = right hip
-      const leftShoulder = toPixels(lm[11]);
-      const rightShoulder = toPixels(lm[12]);
-
-      const center = {
-        x: (leftShoulder.x + rightShoulder.x) / 2,
-        y: (leftShoulder.y + rightShoulder.y) / 2,
-      };
-
-      const shoulderWidth = Math.hypot(
-        leftShoulder.x - rightShoulder.x,
-        leftShoulder.y - rightShoulder.y
-      );
-
-      // If the hips are visible, measure the torso directly.
-      // Otherwise, estimate torso length from the shoulder width.
-      let torsoLength = shoulderWidth * 1.5;
-      if (isVisible(lm[23]) && isVisible(lm[24])) {
-        const leftHip = toPixels(lm[23]);
-        const rightHip = toPixels(lm[24]);
-        const hipCenter = {
-          x: (leftHip.x + rightHip.x) / 2,
-          y: (leftHip.y + rightHip.y) / 2,
+        const center = {
+          x: (leftShoulder.x + rightShoulder.x) / 2,
+          y: (leftShoulder.y + rightShoulder.y) / 2,
         };
-        torsoLength = Math.hypot(
-          center.x - hipCenter.x,
-          center.y - hipCenter.y
+
+        const shoulderWidth = Math.hypot(
+          leftShoulder.x - rightShoulder.x,
+          leftShoulder.y - rightShoulder.y
         );
-      }
 
-      // After mirroring, left shoulder is on the left of the screen,
-      // so angle goes left-to-right.
-      const angle = Math.atan2(
-        rightShoulder.y - leftShoulder.y,
-        rightShoulder.x - leftShoulder.x
-      );
+        // If the hips are visible, measure the torso directly.
+        // Otherwise, estimate torso length from the shoulder width.
+        let torsoLength = shoulderWidth * 1.5;
+        if (isVisible(lm[23]) && isVisible(lm[24])) {
+          const leftHip = toPixels(lm[23]);
+          const rightHip = toPixels(lm[24]);
+          const hipCenter = {
+            x: (leftHip.x + rightHip.x) / 2,
+            y: (leftHip.y + rightHip.y) / 2,
+          };
+          torsoLength = Math.hypot(
+            center.x - hipCenter.x,
+            center.y - hipCenter.y
+          );
+        }
 
-      // Smooth every value toward its new target (exponential moving average).
-      const target = {
-        x: center.x,
-        y: center.y,
-        w: shoulderWidth,
-        t: torsoLength,
-        a: angle,
-      };
+        // After mirroring, left shoulder is on the left of the screen,
+        // so angle goes left-to-right.
+        const angle = Math.atan2(
+          rightShoulder.y - leftShoulder.y,
+          rightShoulder.x - leftShoulder.x
+        );
 
-      if (!smoothedRef.current) {
-        // First frame after shoulders appear: snap directly, no smoothing.
-        smoothedRef.current = { ...target };
-      } else {
-        const s = smoothedRef.current;
-        for (const key in target) {
-          s[key] = smoothValue(s[key], target[key]);
+        // Frame-rate-independent One Euro filtering using real elapsed time.
+        const s = poseFilters.filter(
+          {
+            x: center.x,
+            y: center.y,
+            w: shoulderWidth,
+            t: torsoLength,
+            a: angle,
+          },
+          procStart,
+          minCutoffRef.current
+        );
+
+        const shirtWidth = s.w * widthMultRef.current;
+        const shirtHeight = s.t * heightMultRef.current;
+
+        ctx.save();
+        ctx.translate(s.x, s.y);
+        ctx.rotate(s.a);
+        ctx.drawImage(
+          shirt,
+          -shirtWidth / 2,
+          -shirtHeight * offsetMultRef.current,
+          shirtWidth,
+          shirtHeight
+        );
+        ctx.restore();
+
+        // Composite hair, face, neck and skin pixels back in front of the garment.
+        const segmenter = segmenterRef.current;
+        if (handsInFrontRef.current && segmenter && keepLutRef.current) {
+          const shouldSegment =
+            !compositor.hasMask() || segFrameIndex % segInterval === 0;
+          segFrameIndex += 1;
+
+          if (shouldSegment) {
+            segmenter.segmentForVideo(video, videoTimestamp, (segResult) => {
+              const categoryMask = segResult?.categoryMask;
+              if (categoryMask) {
+                compositor.updateMask(categoryMask, keepLutRef.current);
+              }
+            });
+          }
+
+          compositor.drawForeground(ctx, video);
+          recordFrameCost(performance.now() - procStart);
+        } else {
+          compositor.resetMask();
+          resetAdaptiveSegmentation();
+          lowFpsSinceRef.current = null;
         }
       }
 
-      const s = smoothedRef.current;
-      const shirtWidth = s.w * widthMultRef.current;
-      const shirtHeight = s.t * heightMultRef.current;
-
-      ctx.save();
-      ctx.translate(s.x, s.y);
-      ctx.rotate(s.a);
-      ctx.drawImage(
-        shirt,
-        -shirtWidth / 2,
-        -shirtHeight * offsetMultRef.current,
-        shirtWidth,
-        shirtHeight
-      );
-      ctx.restore();
-
-      // Composite hair, face, neck and skin pixels back in front of the garment.
-      const segmenter = segmenterRef.current;
-      if (handsInFrontRef.current && segmenter && keepLutRef.current) {
-        const interval = Math.max(1, SEGMENT_EVERY_N_FRAMES);
-        const shouldSegment =
-          !compositor.hasMask() || segFrameIndex % interval === 0;
-        segFrameIndex += 1;
-
-        if (shouldSegment) {
-          segmenter.segmentForVideo(video, videoTimestamp, (segResult) => {
-            const categoryMask = segResult?.categoryMask;
-            if (categoryMask) {
-              compositor.updateMask(categoryMask, keepLutRef.current);
-            }
-          });
+      const now = performance.now();
+      if (now - fpsLastTime >= 500) {
+        const nextFps = Math.round((fpsFrames * 1000) / (now - fpsLastTime));
+        fpsFrames = 0;
+        fpsLastTime = now;
+        if (nextFps !== lastReportedFps) {
+          lastReportedFps = nextFps;
+          setFps(nextFps);
         }
 
-        compositor.drawForeground(ctx, video);
-      } else {
-        compositor.resetMask();
-        segFrameIndex = 0;
+        // Safety net: if FPS stays below 12 for 3 seconds while segmentation is active,
+        // automatically turn off "Hands and face in front" and show a notice.
+        if (
+          shouldersVisible &&
+          handsInFrontRef.current &&
+          segmenterRef.current &&
+          nextFps < LOW_FPS_THRESHOLD
+        ) {
+          if (lowFpsSinceRef.current == null) {
+            lowFpsSinceRef.current = now;
+          } else if (now - lowFpsSinceRef.current >= LOW_FPS_DURATION_MS) {
+            handsInFrontRef.current = false;
+            setHandsInFront(false);
+            compositor.resetMask();
+            resetAdaptiveSegmentation();
+            lowFpsSinceRef.current = null;
+            setAutoDisabledNotice(
+              "Hands and face in front turned off automatically (FPS stayed below 12 for 3s)."
+            );
+          }
+        } else {
+          lowFpsSinceRef.current = null;
+        }
       }
+    }
 
-      rafRef.current = requestAnimationFrame(detectLoop);
+    function onVideoFrame() {
+      rvfcRef.current = null;
+      if (!alive) return;
+      processFrame();
+      scheduleNextFrame();
+    }
+
+    function onAnimationFrame() {
+      rafRef.current = null;
+      if (!alive) return;
+      if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        processFrame();
+      }
+      scheduleNextFrame();
     }
 
     // ---- setup ---------------------------------------------------------------
@@ -322,40 +476,47 @@ export default function TryOn({ clothingImage, showControls = false }) {
         const vision = await FilesetResolver.forVisionTasks(WASM_BASE);
         if (!alive) return; // cleaned up while awaiting
 
-        // Load PoseLandmarker and multiclass selfie ImageSegmenter together.
-        // If the segmenter fails, try-on continues working without occlusion.
+        // Load PoseLandmarker and multiclass selfie ImageSegmenter, preferring GPU
+        // and falling back to CPU per model if GPU creation throws.
+        // If the segmenter fails entirely, try-on continues working without occlusion.
         const [landmarkerOutcome, segmenterOutcome] = await Promise.allSettled([
-          PoseLandmarker.createFromOptions(vision, {
-            baseOptions: { modelAssetPath: MODEL_URL },
-            runningMode: "VIDEO",
-          }),
-          ImageSegmenter.createFromOptions(vision, {
-            baseOptions: { modelAssetPath: SEGMENTER_MODEL_URL },
-            runningMode: "VIDEO",
-            outputCategoryMask: true,
-            outputConfidenceMasks: false,
-          }),
+          createWithDelegateFallback(
+            (opts) => PoseLandmarker.createFromOptions(vision, opts),
+            MODEL_URL,
+            { runningMode: "VIDEO" }
+          ),
+          createWithDelegateFallback(
+            (opts) => ImageSegmenter.createFromOptions(vision, opts),
+            SEGMENTER_MODEL_URL,
+            {
+              runningMode: "VIDEO",
+              outputCategoryMask: true,
+              outputConfidenceMasks: false,
+            }
+          ),
         ]);
 
         if (!alive) {
           // Cleaned up while models were downloading - release both now.
           if (landmarkerOutcome.status === "fulfilled") {
-            landmarkerOutcome.value.close();
+            landmarkerOutcome.value.instance.close();
           }
           if (segmenterOutcome.status === "fulfilled") {
-            segmenterOutcome.value.close();
+            segmenterOutcome.value.instance.close();
           }
           return;
         }
 
         if (landmarkerOutcome.status === "rejected") {
           if (segmenterOutcome.status === "fulfilled") {
-            segmenterOutcome.value.close();
+            segmenterOutcome.value.instance.close();
           }
           throw landmarkerOutcome.reason;
         }
 
-        landmarkerRef.current = landmarkerOutcome.value;
+        landmarkerRef.current = landmarkerOutcome.value.instance;
+        const poseDelegate = landmarkerOutcome.value.delegate;
+        let segmenterDelegate = null;
 
         if (segmenterOutcome.status === "rejected") {
           console.warn("[TryOn] segmenter failed to load:", segmenterOutcome.reason);
@@ -363,13 +524,22 @@ export default function TryOn({ clothingImage, showControls = false }) {
             "Hands & face occlusion unavailable (segmentation model failed to load)."
           );
         } else {
-          const segmenter = segmenterOutcome.value;
+          const segmenter = segmenterOutcome.value.instance;
+          segmenterDelegate = segmenterOutcome.value.delegate;
           segmenterRef.current = segmenter;
           keepLutRef.current = buildKeepLookup(segmenter.getLabels());
         }
 
-        // Request webcam access.
-        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        setDelegates({ pose: poseDelegate, segmenter: segmenterDelegate });
+
+        // Request 640x480 @ ~30fps webcam feed with ideal constraints.
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: CANVAS_W },
+            height: { ideal: CANVAS_H },
+            frameRate: { ideal: 30 },
+          },
+        });
         if (!alive) {
           // Cleaned up while getUserMedia was pending.
           stream.getTracks().forEach((t) => t.stop());
@@ -384,7 +554,7 @@ export default function TryOn({ clothingImage, showControls = false }) {
         onLoadedData = () => {
           if (!alive) return;
           setStatus("running");
-          rafRef.current = requestAnimationFrame(detectLoop);
+          scheduleNextFrame();
         };
         video.addEventListener("loadeddata", onLoadedData);
       } catch (err) {
@@ -417,7 +587,14 @@ export default function TryOn({ clothingImage, showControls = false }) {
         onLoadedData = null;
       }
 
-      // Cancel the animation-frame loop.
+      // Cancel whichever frame callback is active.
+      if (
+        rvfcRef.current != null &&
+        typeof video.cancelVideoFrameCallback === "function"
+      ) {
+        video.cancelVideoFrameCallback(rvfcRef.current);
+        rvfcRef.current = null;
+      }
       if (rafRef.current != null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -445,9 +622,8 @@ export default function TryOn({ clothingImage, showControls = false }) {
       }
       keepLutRef.current = null;
       compositor.dispose();
-
-      // Reset smoothed pose so the next mount starts fresh.
-      smoothedRef.current = null;
+      poseFilters.reset();
+      lowFpsSinceRef.current = null;
     };
   }, [clothingImage]); // re-run only if the clothing image URL changes
 
@@ -471,6 +647,7 @@ export default function TryOn({ clothingImage, showControls = false }) {
 
   const isError = status === "error";
   const isLoading = status === "loading";
+  const delegateBadge = formatDelegateBadge(delegates);
 
   return (
     <div style={{ fontFamily: "sans-serif" }}>
@@ -539,13 +716,18 @@ export default function TryOn({ clothingImage, showControls = false }) {
                   const checked = e.target.checked;
                   handsInFrontRef.current = checked;
                   setHandsInFront(checked);
+                  lowFpsSinceRef.current = null;
+                  if (checked) {
+                    setAutoDisabledNotice("");
+                  }
                 }}
               />
               Hands and face in front
             </label>
 
-            <span style={st.fpsBadge} aria-label="Frames per second">
+            <span style={st.fpsBadge} aria-label="Frames per second and delegate">
               FPS: {fps}
+              {delegateBadge ? ` · ${delegateBadge}` : ""}
             </span>
           </div>
 
@@ -554,6 +736,29 @@ export default function TryOn({ clothingImage, showControls = false }) {
               {segmenterError}
             </p>
           )}
+
+          {autoDisabledNotice && (
+            <p style={st.segmenterNotice} role="status">
+              {autoDisabledNotice}
+            </p>
+          )}
+
+          <label style={st.label}>
+            Smoothness (minCutoff): {minCutoffVal.toFixed(2)}
+            <input
+              type="range"
+              min="0.1"
+              max="3"
+              step="0.05"
+              value={minCutoffVal}
+              onChange={(e) => {
+                const v = parseFloat(e.target.value);
+                minCutoffRef.current = v;
+                setMinCutoffVal(v);
+              }}
+              style={st.slider}
+            />
+          </label>
 
           <label style={st.label}>
             Shirt width: {widthVal.toFixed(2)}
@@ -618,18 +823,21 @@ const st = {
   // positioned absolutely inside it.
   viewport: {
     position: "relative",
-    width: CANVAS_W,
-    maxWidth: "100%",
-    aspectRatio: "4 / 3",
+    width: "100%",
+    maxWidth: CANVAS_W,
+    aspectRatio: `${CANVAS_W} / ${CANVAS_H}`,
     background: "#111",
     overflow: "hidden",
+    lineHeight: 0,
   },
   video: {
     position: "absolute",
     top: 0,
     left: 0,
+    display: "block",
     width: "100%",
     height: "100%",
+    objectFit: "fill",
     // Only the video is mirrored; the canvas is NOT flipped.
     transform: "scaleX(-1)",
   },
@@ -637,6 +845,7 @@ const st = {
     position: "absolute",
     top: 0,
     left: 0,
+    display: "block",
     width: "100%",
     height: "100%",
   },

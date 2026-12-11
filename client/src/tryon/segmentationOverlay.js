@@ -35,6 +35,19 @@ export function buildKeepLookup(labels) {
   return lut;
 }
 
+function supportsCanvasFilter(ctx) {
+  if (!ctx || typeof ctx.filter !== "string") return false;
+  const previous = ctx.filter;
+  try {
+    ctx.filter = "blur(1px)";
+    const supported = ctx.filter === "blur(1px)";
+    ctx.filter = previous;
+    return supported;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Creates a reusable two-canvas offscreen compositor (never attached to DOM):
  *  1. `maskCanvas`: sized dynamically to the segmenter mask's own dimensions;
@@ -42,8 +55,8 @@ export function buildKeepLookup(labels) {
  *  2. `fgCanvas`: sized to match the visible canvas (`width` x `height`);
  *     draws the horizontally flipped webcam frame, clips it via
  *     `globalCompositeOperation = "destination-in"` using the smoothed,
- *     horizontally flipped `maskCanvas`, and stamps the remaining foreground
- *     pixels on top of the visible canvas.
+ *     horizontally flipped `maskCanvas` (with `blur(1px)` when supported),
+ *     and stamps the remaining foreground pixels on top of the visible canvas.
  *
  * @param {number} width - Visible canvas width in pixels.
  * @param {number} height - Visible canvas height in pixels.
@@ -56,6 +69,7 @@ export function createForegroundCompositor(width, height) {
   fgCanvas.width = width;
   fgCanvas.height = height;
   const fgCtx = fgCanvas.getContext("2d");
+  const canUseFilter = supportsCanvasFilter(fgCtx);
 
   let maskImageData = null;
   let hasValidMask = false;
@@ -127,6 +141,9 @@ export function createForegroundCompositor(width, height) {
       // Step 4a: draw the current video frame horizontally flipped to match
       // the CSS-mirrored <video> element on screen.
       fgCtx.globalCompositeOperation = "source-over";
+      if (canUseFilter) {
+        fgCtx.filter = "none";
+      }
       fgCtx.clearRect(0, 0, width, height);
 
       fgCtx.save();
@@ -140,6 +157,9 @@ export function createForegroundCompositor(width, height) {
       fgCtx.globalCompositeOperation = "destination-in";
       fgCtx.imageSmoothingEnabled = true;
       fgCtx.imageSmoothingQuality = "high";
+      if (canUseFilter) {
+        fgCtx.filter = "blur(1px)";
+      }
       fgCtx.translate(width, 0);
       fgCtx.scale(-1, 1);
       fgCtx.drawImage(maskCanvas, 0, 0, width, height);
