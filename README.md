@@ -1,5 +1,7 @@
 # Virtual Try-On Store
 
+[![CI](https://github.com/VIRTUAL-TRYON-STORE/virtual_tryon_store/actions/workflows/ci.yml/badge.svg)](https://github.com/VIRTUAL-TRYON-STORE/virtual_tryon_store/actions/workflows/ci.yml)
+
 A monorepo scaffold for a virtual try-on e-commerce app built with React (Vite), Node.js + Express, and SQLite (via **sql.js** — a pure-JS/WASM SQLite driver that requires no C++ compiler).
 
 ---
@@ -115,3 +117,14 @@ This outputs the production static files to `client/dist/`.
 ### 3 — HTTPS Requirement for Virtual Try-On
 
 Browser camera access (`getUserMedia`) only works in secure contexts: **`https://`** in production (or **`http://localhost`** during local development). Deploy the client over HTTPS so the virtual try-on camera works for users.
+
+---
+
+## Running the tests
+
+Server API tests use Node's built-in test runner (`node:test` and `node:assert`) against an isolated temporary SQLite database inside `os.tmpdir()` so the real `server/data/store.db` is never touched.
+
+```bash
+cd server
+npm test
+```

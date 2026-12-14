@@ -7,7 +7,7 @@ const path = require("path");
 // For a small dev project this is perfectly fine; swap for better-sqlite3
 // (requires Visual Studio Build Tools on Windows) when you need production perf.
 
-const DB_PATH = path.join(__dirname, "data", "store.db");
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, "data", "store.db");
 
 // sql.js must be initialised asynchronously (it loads a WASM binary).
 // We export a promise so index.js can await it before starting the server.
@@ -207,6 +207,10 @@ const dbPromise = initSqlJs().then((SQL) => {
   // ── Persist helper ────────────────────────────────────────────────────────
   // Call this after every write so changes survive server restarts.
   db.persist = () => {
+    const dir = path.dirname(DB_PATH);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
     const data = db.export();
     fs.writeFileSync(DB_PATH, Buffer.from(data));
   };
