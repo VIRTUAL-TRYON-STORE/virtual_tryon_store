@@ -5,6 +5,10 @@ node_modules/
 # Environment variable files (never commit secrets)
 .env
 **/.env
+.env.*
+**/.env.*
+!.env.example
+!**/.env.example
 
 # SQLite database file (auto-generated at runtime)
 **/*.db

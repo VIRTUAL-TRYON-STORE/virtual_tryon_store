@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
+import { apiFetch, ApiError } from "../api.js";
+import usePageTitle from "../hooks/usePageTitle.js";
+import ErrorMessage from "../components/ErrorMessage.jsx";
 import { useCartContext } from "../context/CartContext.jsx";
 import TryOn from "../tryon/TryOn.jsx";
 import ProductCard from "../components/ProductCard.jsx";
@@ -29,44 +32,56 @@ export default function ProductDetail() {
   const [relatedProducts, setRelatedProducts] = useState([]);
   const [loading, setLoading]           = useState(true);
   const [error, setError]               = useState(null);
+  const [retryCount, setRetryCount]     = useState(0);
   const [isTryingOn, setIsTryingOn]     = useState(false);
   const [showControls, setShowControls] = useState(false);
+
+  usePageTitle(
+    product
+      ? product.name
+      : error === "not-found"
+      ? "Product not found"
+      : "Product"
+  );
 
   // Brief "Added!" feedback — reset after 1.5 s
   const [added, setAdded] = useState(false);
 
-  // Re-fetch whenever :id changes
+  // Re-fetch whenever :id changes (or when user clicks Retry)
   useEffect(() => {
+    let cancelled = false;
+
     // When the user clicks a related product, scroll to top and reset try-on state
     window.scrollTo(0, 0);
+    setProduct(null);
     setIsTryingOn(false);
     setShowControls(false);
     setLoading(true);
     setError(null);
 
     // Fetch the current product details
-    fetch(`/api/products/${id}`)
-      .then((res) => {
-        if (res.status === 404) throw new Error("not-found");
-        if (!res.ok)            throw new Error(`Server error: ${res.status}`);
-        return res.json();
-      })
+    apiFetch(`/api/products/${id}`)
       .then((data) => {
+        if (cancelled) return;
         setProduct(data);
         setLoading(false);
       })
       .catch((err) => {
-        setError(err.message);
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setError("not-found");
+        } else if (err instanceof ApiError) {
+          setError(err.message);
+        } else {
+          setError("We can't reach the store right now. Please try again.");
+        }
         setLoading(false);
       });
 
     // Fetch "You may also like" related products (up to 4 other items, try-on items first)
-    fetch("/api/products")
-      .then((res) => {
-        if (!res.ok) return [];
-        return res.json();
-      })
+    apiFetch("/api/products")
       .then((all) => {
+        if (cancelled) return;
         const others = all.filter((p) => String(p.id) !== String(id));
         others.sort((a, b) => {
           const aHas = Boolean(a.tryon_image_url);
@@ -78,9 +93,14 @@ export default function ProductDetail() {
         setRelatedProducts(others.slice(0, 4));
       })
       .catch(() => {
+        if (cancelled) return;
         setRelatedProducts([]);
       });
-  }, [id]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [id, retryCount]);
 
   function handleAddToCart() {
     addToCart(product);
@@ -116,25 +136,33 @@ export default function ProductDetail() {
 
   // ── Error / Not-found state ─────────────────────────────────────────────────
   if (error) {
-    const isNotFound = error === "not-found";
+    if (error === "not-found") {
+      return (
+        <div className="page">
+          <div className="pd-not-found">
+            <span className="pd-not-found-icon" aria-hidden="true">
+              🕵️
+            </span>
+            <h1 className="pd-not-found-heading">Product not found</h1>
+            <p className="pd-not-found-sub">
+              This product doesn't exist or may have been removed from the catalogue.
+            </p>
+            <Link to="/" className="btn btn-primary" id="back-to-collection-btn">
+              ← Back to collection
+            </Link>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="page">
-        <div className="pd-not-found">
-          <span className="pd-not-found-icon" aria-hidden="true">
-            {isNotFound ? "🕵️" : "⚠️"}
-          </span>
-          <h1 className="pd-not-found-heading">
-            {isNotFound ? "Product not found" : "Something went wrong"}
-          </h1>
-          <p className="pd-not-found-sub">
-            {isNotFound
-              ? "This product doesn't exist or may have been removed from the catalogue."
-              : error}
-          </p>
-          <Link to="/" className="btn btn-primary" id="back-to-collection-btn">
-            ← Back to collection
-          </Link>
-        </div>
+        <ErrorMessage
+          title="Unable to load product"
+          message={error}
+          onRetry={() => setRetryCount((c) => c + 1)}
+          showHomeLink
+        />
       </div>
     );
   }

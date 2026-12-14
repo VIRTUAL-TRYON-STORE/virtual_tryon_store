@@ -9,6 +9,7 @@ import Cart              from "./pages/Cart.jsx";
 import Wishlist          from "./pages/Wishlist.jsx";
 import Checkout          from "./pages/Checkout.jsx";
 import OrderConfirmation from "./pages/OrderConfirmation.jsx";
+import NotFound          from "./pages/NotFound.jsx";
 import TryOn             from "./tryon/TryOn.jsx";
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -31,6 +32,7 @@ export default function App() {
             <Route path="/checkout"     element={<Checkout />}      />
             <Route path="/order/:id"    element={<OrderConfirmation />} />
             <Route path="/tryon-test"   element={<TryOn clothingImage="/shirts/shirt.png" showControls />} />
+            <Route path="*"             element={<NotFound />}      />
           </Routes>
 
           {/* Footer is always visible on every page */}

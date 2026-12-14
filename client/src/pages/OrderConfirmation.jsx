@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import { apiFetch, ApiError } from "../api.js";
+import usePageTitle from "../hooks/usePageTitle.js";
+import ErrorMessage from "../components/ErrorMessage.jsx";
 
 // ── OrderConfirmation page ─────────────────────────────────────────────────────
 // Mounted at /order/:id.
@@ -23,34 +26,45 @@ export default function OrderConfirmation() {
   const [order,   setOrder]   = useState(null);
   const [loading, setLoading] = useState(true);
   const [error,   setError]   = useState("");
+  const [isNotFound, setIsNotFound] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+
+  usePageTitle(order ? `Order #${order.id}` : "Order");
 
   // ── Fetch order on mount ───────────────────────────────────────────────────
   // The empty dependency array [] means this runs only once, when the
   // component first appears on screen — exactly like componentDidMount.
   useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError("");
+    setIsNotFound(false);
+
     async function fetchOrder() {
       try {
-        const res = await fetch(`http://localhost:5000/api/orders/${id}`);
-        if (res.status === 404) {
-          setError(`Order #${id} was not found.`);
-          setLoading(false);
-          return;
-        }
-        if (!res.ok) {
-          setError("Could not load order details.");
-          setLoading(false);
-          return;
-        }
-        const data = await res.json();
+        const data = await apiFetch(`/api/orders/${id}`);
+        if (cancelled) return;
         setOrder(data);
-      } catch {
-        setError("Could not reach the server.");
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setIsNotFound(true);
+          setError(`Order #${id} was not found.`);
+        } else if (err instanceof ApiError) {
+          setError("Could not load order details.");
+        } else {
+          setError("We can't reach the store right now. Please try again.");
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
     fetchOrder();
-  }, [id]); // re-run if :id ever changes (e.g., navigating between orders)
+
+    return () => {
+      cancelled = true;
+    };
+  }, [id, retryCount]); // re-run if :id changes or user clicks Retry
 
   // ── Loading state ─────────────────────────────────────────────────────────
   if (loading) {
@@ -62,12 +76,13 @@ export default function OrderConfirmation() {
     return (
       <div className="page">
         <div className="confirm-card">
-          <p className="status-msg error">{error}</p>
-          <div className="confirm-actions">
-            <Link to="/" className="btn btn-primary" id="back-to-shop-btn">
-              Back to Shop
-            </Link>
-          </div>
+          <ErrorMessage
+            title={isNotFound ? "Order not found" : "Unable to load order"}
+            message={error}
+            onRetry={isNotFound ? undefined : () => setRetryCount((c) => c + 1)}
+            showHomeLink
+            homeLabel="Back to Shop"
+          />
         </div>
       </div>
     );

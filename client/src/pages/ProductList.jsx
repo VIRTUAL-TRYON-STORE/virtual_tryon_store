@@ -1,5 +1,8 @@
 import { useEffect, useState, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
+import { apiFetch, ApiError } from "../api.js";
+import usePageTitle from "../hooks/usePageTitle.js";
+import ErrorMessage from "../components/ErrorMessage.jsx";
 import SearchToolbar from "../components/SearchToolbar.jsx";
 import ProductCard  from "../components/ProductCard.jsx";
 
@@ -21,26 +24,39 @@ import ProductCard  from "../components/ProductCard.jsx";
 //    of products from the full list — no second state copy, no risk of the
 //    two arrays going out of sync.
 export default function ProductList() {
+  usePageTitle("Home");
+
   // ── Server data ────────────────────────────────────────────────────────────
-  const [products, setProducts] = useState([]);
-  const [loading, setLoading]   = useState(true);
-  const [error, setError]       = useState(null);
+  const [products, setProducts]     = useState([]);
+  const [loading, setLoading]       = useState(true);
+  const [error, setError]           = useState(null);
+  const [retryCount, setRetryCount] = useState(0);
 
   useEffect(() => {
-    fetch("/api/products")
-      .then((res) => {
-        if (!res.ok) throw new Error(`Server error: ${res.status}`);
-        return res.json();
-      })
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+
+    apiFetch("/api/products")
       .then((data) => {
+        if (cancelled) return;
         setProducts(data);
         setLoading(false);
       })
       .catch((err) => {
-        setError(err.message);
+        if (cancelled) return;
+        setError(
+          err instanceof ApiError
+            ? err.message
+            : "We can't reach the store right now. Please try again."
+        );
         setLoading(false);
       });
-  }, []);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [retryCount]);
 
   // ── Price bounds derived from the full catalogue ───────────────────────────
   // useMemo avoids recomputing on every render; only recalculates when
@@ -154,7 +170,17 @@ export default function ProductList() {
   }, [products, q, sort, maxPrice, category]);
 
   // ── Early returns ──────────────────────────────────────────────────────────
-  if (error) return <p className="status-msg error">Error: {error}</p>;
+  if (error) {
+    return (
+      <div className="page">
+        <ErrorMessage
+          title="Unable to load collection"
+          message={error}
+          onRetry={() => setRetryCount((c) => c + 1)}
+        />
+      </div>
+    );
+  }
 
   return (
     <>

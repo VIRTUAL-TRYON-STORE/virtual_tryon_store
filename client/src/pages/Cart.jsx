@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import usePageTitle from "../hooks/usePageTitle.js";
 import { useCartContext } from "../context/CartContext.jsx";
 
 // ── Cart page ─────────────────────────────────────────────────────────────────
@@ -16,6 +17,8 @@ import { useCartContext } from "../context/CartContext.jsx";
 //   • Sticky order-summary card that follows the scroll
 //   • Friendly empty-cart state with an illustration-style icon
 export default function Cart() {
+  usePageTitle("Cart");
+
   const { items, removeFromCart, updateQuantity, clearCart, totalPrice } =
     useCartContext();
 
