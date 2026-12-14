@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { apiFetch, ApiError } from "../api.js";
+import usePageTitle from "../hooks/usePageTitle.js";
+import ErrorMessage from "../components/ErrorMessage.jsx";
 import { useWishlistContext } from "../context/WishlistContext.jsx";
 import { useCartContext } from "../context/CartContext.jsx";
 import ProductCard from "../components/ProductCard.jsx";
@@ -18,31 +21,44 @@ import ProductCard from "../components/ProductCard.jsx";
 // 4. Loading state with animated skeleton cards while data is being fetched.
 // 5. Friendly empty state with an icon and direct link back to collection.
 export default function Wishlist() {
+  usePageTitle("Wishlist");
+
   const { wishlist, removeFromWishlist } = useWishlistContext();
   const { addToCart } = useCartContext();
 
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [retryCount, setRetryCount] = useState(0);
 
   // Map to track temporary "Added!" feedback per product id
   const [addedMap, setAddedMap] = useState({});
 
   useEffect(() => {
-    fetch("/api/products")
-      .then((res) => {
-        if (!res.ok) throw new Error(`Server error: ${res.status}`);
-        return res.json();
-      })
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+
+    apiFetch("/api/products")
       .then((data) => {
+        if (cancelled) return;
         setProducts(data);
         setLoading(false);
       })
       .catch((err) => {
-        setError(err.message);
+        if (cancelled) return;
+        setError(
+          err instanceof ApiError
+            ? err.message
+            : "We can't reach the store right now. Please try again."
+        );
         setLoading(false);
       });
-  }, []);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [retryCount]);
 
   function handleAddToCart(product) {
     addToCart(product);
@@ -84,14 +100,12 @@ export default function Wishlist() {
   if (error) {
     return (
       <div className="page">
-        <div className="cart-empty wishlist-empty">
-          <span className="cart-empty-icon" aria-hidden="true">⚠️</span>
-          <h1>Unable to load your wishlist</h1>
-          <p className="cart-empty-sub">{error}</p>
-          <Link to="/" className="btn btn-primary">
-            Back to collection
-          </Link>
-        </div>
+        <ErrorMessage
+          title="Unable to load your wishlist"
+          message={error}
+          onRetry={() => setRetryCount((c) => c + 1)}
+          showHomeLink
+        />
       </div>
     );
   }

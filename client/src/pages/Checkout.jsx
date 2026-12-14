@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { apiFetch, ApiError } from "../api.js";
+import usePageTitle from "../hooks/usePageTitle.js";
 import { useCartContext } from "../context/CartContext.jsx";
 
 // ── Checkout page ─────────────────────────────────────────────────────────────
@@ -27,6 +29,8 @@ import { useCartContext } from "../context/CartContext.jsx";
 //   • Form labels uppercase-spaced, inputs with green focus ring
 //   • Server errors rendered as a styled red alert banner
 export default function Checkout() {
+  usePageTitle("Checkout");
+
   const { items, totalPrice, clearCart } = useCartContext();
   const navigate = useNavigate();
 
@@ -76,20 +80,11 @@ export default function Checkout() {
     };
 
     try {
-      const res = await fetch("http://localhost:5000/api/orders", {
+      const data = await apiFetch("/api/orders", {
         method:  "POST",
         headers: { "Content-Type": "application/json" },
         body:    JSON.stringify(payload),
       });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        // The server sent back a 4xx/5xx with { error: "..." }
-        setServerError(data.error || "Something went wrong. Please try again.");
-        setLoading(false);
-        return;
-      }
 
       // ── Success ─────────────────────────────────────────────────────────
       // 1. Clear the cart (CartContext wipes localStorage too via useEffect).
@@ -98,8 +93,13 @@ export default function Checkout() {
       navigate(`/order/${data.orderId}`);
 
     } catch (err) {
-      // Network error (server is down, etc.)
-      setServerError("Could not reach the server. Please try again.");
+      if (err instanceof ApiError) {
+        // The server sent back a 4xx/5xx with { error: "..." }
+        setServerError(err.data?.error || "Something went wrong. Please try again.");
+      } else {
+        // Network error (server is down, etc.)
+        setServerError("Could not reach the server. Please try again.");
+      }
       setLoading(false);
     }
   }
